@@ -1,0 +1,327 @@
+-- LocalScript: CalmingVisualizerWithDancers.lua
+-- Place in StarterPlayer -> StarterPlayerScripts
+-- Studio-safe: creates a visualizer GUI, stage with simple dancing dummies, and plays music.
+-- Replace MUSIC_ASSET_ID with a valid rbxassetid://... audio asset you uploaded.
+
+local Players = game:GetService("Players")
+local TweenService = game:GetService("TweenService")
+local RunService = game:GetService("RunService")
+local HttpService = game:GetService("HttpService")
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- ====== CONFIG ======
+local MUSIC_ASSET_ID = "rbxassetid://98498858576401" -- replace with a valid audio asset
+local MUSIC_VOLUME = 0.6
+local NUM_BARS = 20
+local SMOOTHING = 8 -- higher = smoother/slower response
+local STAGE_RADIUS = 10
+local DUMMY_COUNT = 3 -- number of friend dancers
+local STAGE_Y = 3
+local ORBIT_SPEED = 12 -- camera degrees per second
+-- ====================
+
+-- Quick instance helper
+local function new(className, props)
+	local obj = Instance.new(className)
+	if props then
+		for k, v in pairs(props) do
+			obj[k] = v
+		end
+	end
+	return obj
+end
+
+-- Clear previous GUI if present (handy for testing)
+local existing = playerGui:FindFirstChild("CalmingVisualizerGUI")
+if existing then existing:Destroy() end
+
+-- ---------------------
+-- Create ScreenGui Visualizer
+-- ---------------------
+local screenGui = new("ScreenGui", {Name = "CalmingVisualizerGUI", Parent = playerGui, ResetOnSpawn = false})
+local background = new("Frame", {
+	Name = "Background", Parent = screenGui,
+	AnchorPoint = Vector2.new(0.5,0.5), Position = UDim2.new(0.5,0.5,0.5,0),
+	Size = UDim2.new(1,0,1,0), BackgroundColor3 = Color3.fromRGB(6,6,8), BackgroundTransparency = 0
+})
+local blurFrame = new("Frame", {
+	Name = "Dim", Parent = background,
+	Size = UDim2.new(1,0,1,0), BackgroundColor3 = Color3.fromRGB(0,0,0), BackgroundTransparency = 0.6
+})
+
+-- Center stage area for thumbnails & visualizer
+local centerFrame = new("Frame", {
+	Name = "Center", Parent = background,
+	AnchorPoint = Vector2.new(0.5,0.5), Position = UDim2.new(0.5,0.5,0.45,0),
+	Size = UDim2.new(0,900,0,520), BackgroundTransparency = 1
+})
+
+-- Left: player + friends thumbnails
+local leftPanel = new("Frame", {
+	Name = "Avatars", Parent = centerFrame,
+	Position = UDim2.new(0, 18, 0, 12), Size = UDim2.new(0, 300, 1, -24),
+	BackgroundTransparency = 1
+})
+new("UICorner", {Parent = leftPanel, CornerRadius = UDim.new(0,12)})
+
+local title = new("TextLabel", {
+	Name = "Title", Parent = leftPanel,
+	Position = UDim2.new(0,0,0,0), Size = UDim2.new(1,0,0,36),
+	Text = "Chill Visualizer", TextColor3 = Color3.fromRGB(230,230,235),
+	Font = Enum.Font.GothamBold, TextSize = 20, BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left
+})
+local subtitle = new("TextLabel", {
+	Name = "Sub", Parent = leftPanel,
+	Position = UDim2.new(0,6,0,28), Size = UDim2.new(1,0,0,20),
+	Text = "Relaxed visuals • avatars dancing", TextColor3 = Color3.fromRGB(170,170,180),
+	Font = Enum.Font.Gotham, TextSize = 14, BackgroundTransparency = 1, TextXAlignment = Enum.TextXAlignment.Left
+})
+
+-- Avatar thumbnails container
+local thumbContainer = new("Frame", {
+	Name = "Thumbs", Parent = leftPanel,
+	Position = UDim2.new(0,0,0,64), Size = UDim2.new(1,0,0,200), BackgroundTransparency = 1
+})
+
+-- Create thumbnail image helper using GetUserThumbnailAsync
+local function makeThumbnailImage(userId, size, parent, titleText)
+	size = size or 160
+	local label = new("Frame", {Parent = parent, Size = UDim2.new(0, size, 0, size), BackgroundColor3 = Color3.fromRGB(18,18,20)})
+	new("UICorner", {Parent = label, CornerRadius = UDim.new(0,12)})
+	local thumb = new("ImageLabel", {Parent = label, Size = UDim2.new(1,1,1,1), BackgroundTransparency = 1})
+	thumb.ScaleType = Enum.ScaleType.Fit
+
+	-- Title below
+	local tlabel = new("TextLabel", {Parent = parent, Size = UDim2.new(0, size, 0, 24), BackgroundTransparency = 1, Text = titleText or "", TextColor3 = Color3.fromRGB(220,220,225), Font = Enum.Font.Gotham, TextSize = 14})
+	tlabel.Position = UDim2.new(0,0,0, size + 6)
+
+	-- Fetch thumbnail safely
+	spawn(function()
+		local ok, url = pcall(function()
+			return Players:GetUserThumbnailAsync(userId, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size420x420)
+		end)
+		if ok and url then
+			thumb.Image = url
+		else
+			thumb.Image = "" -- fallback blank
+		end
+	end)
+
+	return label, thumb, tlabel
+end
+
+-- Place player thumbnail on top
+local playerThumbFrame, playerThumbImg, playerNameLabel = makeThumbnailImage(player.UserId, 160, thumbContainer, player.Name)
+playerThumbFrame.Position = UDim2.new(0, 0, 0, 0)
+playerNameLabel.Position = UDim2.new(0, 0, 0, 166)
+
+-- Get up to DUMMY_COUNT friends and show their thumbnails
+local friendIds = {}
+pcall(function()
+	local ok, friends = pcall(function() return Players:GetFriendsAsync(player.UserId) end)
+	if ok and type(friends) == "table" then
+		for i = 1, math.min(#friends, DUMMY_COUNT) do
+			table.insert(friendIds, friends[i].Id)
+		end
+	end
+end)
+
+-- If friend fetching failed or returned none, just use placeholders (the local player duplicated)
+if #friendIds == 0 then
+	for i = 1, DUMMY_COUNT do
+		table.insert(friendIds, player.UserId)
+	end
+end
+
+local friendThumbs = {}
+for i, fid in ipairs(friendIds) do
+	local x = (i-1) * 170 + 170
+	local fFrame, fImg, fLabel = makeThumbnailImage(fid, 120, thumbContainer, "Friend "..i)
+	fFrame.Position = UDim2.new(0, x, 0, 0)
+	fLabel.Position = UDim2.new(0, x, 0, 126)
+	table.insert(friendThumbs, {frame = fFrame, img = fImg, label = fLabel, id = fid})
+end
+
+-- ---------------------
+-- Visualizer bars: right side
+-- ---------------------
+local rightPanel = new("Frame", {
+	Name = "VisualizerPanel", Parent = centerFrame,
+	Position = UDim2.new(0, 340, 0, 12), Size = UDim2.new(0, 520, 1, -24), BackgroundTransparency = 1
+})
+
+local barContainer = new("Frame", {Parent = rightPanel, Size = UDim2.new(1, -20, 1, -40), Position = UDim2.new(0, 10, 0, 20), BackgroundTransparency = 1})
+new("UICorner", {Parent = barContainer, CornerRadius = UDim.new(0,8)})
+
+local bars = {}
+for i = 1, NUM_BARS do
+	local w = (barContainer.AbsoluteSize.X - 8) / NUM_BARS
+	local bar = new("Frame", {Parent = barContainer, BackgroundColor3 = Color3.fromRGB(110, 100, 220), BorderSizePixel = 0})
+	local corner = new("UICorner", {Parent = bar, CornerRadius = UDim.new(0, 6)})
+	bar.AnchorPoint = Vector2.new(0.5, 1)
+	bar.Position = UDim2.new(((i-1)/(NUM_BARS-1)), 0, 1, 0)
+	bar.Size = UDim2.new(1/NUM_BARS, -6, 0, 8)
+	table.insert(bars, {frame = bar, targetHeight = 8, smooth = 0})
+end
+
+-- Adjust bar positions when resized
+barContainer:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+	local total = #bars
+	for i, entry in ipairs(bars) do
+		local bar = entry.frame
+		bar.Position = UDim2.new(((i-1)/(total-1)), 0, 1, 0)
+		bar.Size = UDim2.new(1/total, -6, 0, 8)
+	end
+end)
+
+-- ---------------------
+-- Stage & Dummies (simple parts that "dance")
+-- ---------------------
+local workspace = game:GetService("Workspace")
+local stageFolder = workspace:FindFirstChild("CalmingVisualizerStage") or Instance.new("Folder", workspace)
+stageFolder.Name = "CalmingVisualizerStage"
+stageFolder:ClearAllChildren()
+
+-- Center stage platform
+local platform = new("Part", {Parent = stageFolder, Size = Vector3.new(24, 1, 12), Anchored = true, CanCollide = false, Position = Vector3.new(0, STAGE_Y-0.5, 0)})
+platform.Name = "Stage"
+platform.Material = Enum.Material.Matte
+platform.Color = Color3.fromRGB(22,22,26)
+
+-- Create a simple humanoid-like dummy (not full rig), with a Body part and a Head
+local function createDummy(name, pos)
+	local mdl = Instance.new("Model", stageFolder)
+	mdl.Name = name
+
+	local root = new("Part", {Parent = mdl, Name = "HumRoot", Size = Vector3.new(2, 2, 1), Anchored = false, CanCollide = false, Position = pos})
+	local head = new("Part", {Parent = mdl, Name = "Head", Size = Vector3.new(1.6,1.6,1.6), Anchored = false, CanCollide = false, Position = pos + Vector3.new(0,1.6,0)})
+	local neck = new("Weld", {Parent = head})
+	neck.Part0 = head
+	neck.Part1 = root
+	neck.C0 = CFrame.new(0, -1.0, 0)
+
+	local humanoid = new("Humanoid", {Parent = mdl})
+	-- Create attachments for simple movement
+	root.Anchored = true -- keep them anchored in place on the stage
+	head.Anchored = true
+
+	return mdl, root, head
+end
+
+local dancers = {}
+-- Player's own avatar thumbnail is already shown in GUI; create dummy dancers on stage
+for i = 1, DUMMY_COUNT + 1 do
+	local ang = (i-1) * (math.pi * 2) / (DUMMY_COUNT + 1)
+	local pos = Vector3.new(math.cos(ang) * STAGE_RADIUS * 0.6, STAGE_Y + 0.5, math.sin(ang) * STAGE_RADIUS * 0.6)
+	local name = (i == 1) and ("PlayerDummy") or ("FriendDummy"..(i-1))
+	local mdl, root, head = createDummy(name, pos)
+	-- small color variation
+	local hue = (i / (DUMMY_COUNT + 1)) % 1
+	local color = Color3.fromHSV(hue, 0.6, 0.95)
+	for _, part in ipairs(mdl:GetDescendants()) do
+		if part:IsA("BasePart") then
+			part.Color = color
+		end
+	end
+	table.insert(dancers, {model = mdl, root = root, head = head, basePos = pos, phase = math.random() * math.pi * 2})
+end
+
+-- ---------------------
+-- Camera orbit (local camera)
+-- ---------------------
+local cam = workspace.CurrentCamera
+cam.CameraType = Enum.CameraType.Scriptable
+local camDist = 30
+local camAngle = 0
+local camHeight = STAGE_Y + 6
+
+-- Smooth target camera positioning
+local camTarget = Vector3.new(0, STAGE_Y + 1.5, 0)
+
+-- ---------------------
+-- Sound setup
+-- ---------------------
+local sound = new("Sound", {Parent = playerGui, SoundId = MUSIC_ASSET_ID, Volume = MUSIC_VOLUME, Looped = true})
+-- Play music when loaded (use :Play() and allow engine to fetch)
+pcall(function() sound:Play() end)
+
+-- ---------------------
+-- Visualizer loop (react to sound.PlaybackLoudness)
+-- ---------------------
+local lastLoudness = 0
+local barsCount = #bars
+
+RunService.RenderStepped:Connect(function(dt)
+	-- update camera orbit
+	camAngle = (camAngle + ORBIT_SPEED * dt) % 360
+	local rad = math.rad(camAngle)
+	local camPos = camTarget + Vector3.new(math.cos(rad) * camDist, camHeight, math.sin(rad) * camDist)
+	cam.CFrame = CFrame.new(camPos, camTarget)
+
+	-- update dancers: procedural bob + sway + rotation
+	local t = tick()
+	for i, d in ipairs(dancers) do
+		local phase = d.phase
+		local bob = math.sin(t * 1.8 + phase) * 0.25
+		local sway = math.sin(t * 2.2 + phase) * 8
+		local rot = CFrame.Angles(0, math.rad(sway), 0)
+		local pos = d.basePos + Vector3.new(0, bob, 0)
+		d.root.Position = pos
+		d.head.Position = pos + Vector3.new(0, 1.2 + bob, 0)
+		-- make the model look slightly rotating around center
+		local lookOffset = (pos - camTarget)
+		if lookOffset.Magnitude > 0.001 then
+			local newCF = CFrame.new(pos) * rot
+			-- Apply to parts (they are anchored)
+			for _, part in ipairs(d.model:GetDescendants()) do
+				if part:IsA("BasePart") then
+					part.CFrame = CFrame.new(part.Position) * rot
+				end
+			end
+		end
+	end
+
+	-- measure loudness (PlaybackLoudness is per-frame, may be zero if not playing)
+	local loudness = 0
+	-- Use pcall because PlaybackLoudness might not be available instantly
+	pcall(function() loudness = sound.PlaybackLoudness end)
+
+	-- smoothing: lerp lastLoudness -> loudness
+	lastLoudness = lastLoudness + (loudness - lastLoudness) * math.clamp(dt * SMOOTHING, 0, 1)
+
+	-- Update bars target heights based on lastLoudness and a random spectral distribution
+	for i, entry in ipairs(bars) do
+		local strength = lastLoudness * (0.04 + 0.06 * math.sin(i + t * 2)) -- tweak multipliers to taste
+		local h = math.clamp(8 + strength * 600, 8, 360)
+		entry.targetHeight = h
+		-- smoothing per-bar
+		entry.smooth = entry.smooth + (entry.targetHeight - entry.smooth) * math.clamp(dt * 10, 0, 1)
+		entry.frame.Size = UDim2.new(entry.frame.Size.X.Scale, entry.frame.Size.X.Offset, 0, entry.smooth)
+		-- gradient color across the bar index
+		local col = Color3.fromHSV((i / barsCount + t * 0.08) % 1, 0.7, 1)
+		entry.frame.BackgroundColor3 = col
+	end
+end)
+
+-- ---------------------
+-- Cleanup when player leaves GUI or respawns
+-- ---------------------
+player.CharacterAdded:Connect(function(char)
+	-- keep camera script when respawning, re-parent sound to new gui if needed
+	if sound and not sound.IsDescendantOf(playerGui) then
+		sound.Parent = playerGui
+	end
+end)
+
+player.AncestryChanged:Connect(function()
+	if not player:IsDescendantOf(game) then
+		-- stop sound & cleanup stage
+		if sound then pcall(function() sound:Stop() end) end
+		if stageFolder and stageFolder.Parent then stageFolder:Destroy() end
+		if screenGui and screenGui.Parent then screenGui:Destroy() end
+	end
+end)
+
+-- friendly console message
+print("Calming visualizer loaded. Replace MUSIC_ASSET_ID if audio doesn't play. Enjoy the vibes ✨")
